@@ -240,3 +240,25 @@ For a runnable returned by `bind_tools()`, use
 `acapture_completion(bound.astream(messages))` to preserve the binding's request
 options. `calculate_stats()` also accepts interrupted traces and reports whatever
 measurements arrived before the interruption.
+
+### Local model traces
+
+Use the same record for an invoke result, a LangGraph model-end message, or
+a captured stream (including interrupted streams).
+
+```python
+from pathlib import Path
+from langchain_openai_compatible import JsonlTrace, model_trace_fields
+
+trace = JsonlTrace(Path.home() / ".local/state/my-agent/traces")
+answer = model.invoke(messages)
+trace.event("model_round", **model_trace_fields(answer))
+```
+
+Each line carries a type, Unix timestamp and trace ID. Existing writers can
+unpack the same fields. The completion preserves the evidence for recalculation
+and stats is a snapshot. For streams pass `stream.get_trace()` after leaving
+the capture context, including on failure. A merged graph message has no client
+clock samples. Full records may contain sensitive text, tool calls, headers and
+raw backend data. Use `model_trace_fields(answer, include_completion=False)`
+for stats only. No files are created unless you opt into a writer.

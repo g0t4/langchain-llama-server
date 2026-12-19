@@ -9,8 +9,11 @@ from .completion import (
     capture_completion,
 )
 from .stats import CompletionStats, calculate_stats
+from .tracing import JsonlTrace, model_trace_fields
 
 __all__ = [
+    "JsonlTrace",
+    "model_trace_fields",
     "AccumulatedCompletion",
     "AsyncCompletionStream",
     "ChatOpenAICompatible",
