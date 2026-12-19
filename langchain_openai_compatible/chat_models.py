@@ -28,6 +28,9 @@ def _infer_backend(payload: dict, generation_info: dict | None) -> str | None:
     declared = headers.get("x-inference-backend", "").strip().lower()
     if declared:
         return declared
+    backend = payload.get("backend")
+    if isinstance(backend, str) and backend.strip():
+        return backend.strip().lower()
     if headers.get("server", "").lower() == "llama.cpp":
         return "llama-server"
 

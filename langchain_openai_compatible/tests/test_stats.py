@@ -76,3 +76,13 @@ def test_multiple_choices_preserve_request_counts():
                                         "timings": {"predicted_per_second": 7}}))
     assert stats.output.tokens == 8
     assert stats.output.tokens_per_second is None
+
+
+def test_backend_from_metadata_or_raw_events():
+    trace = completion({"backend": "muse-inference"}, {"timings": {"prompt_n": 1, "cache_n": 248}})
+    stats = calculate_stats(trace)
+    assert stats.backend == "muse-inference"
+    assert stats.input.tokens == 249
+    trace.message.response_metadata["backend"] = "declared"
+    assert calculate_stats(trace).backend == "declared"
+    assert calculate_stats(trace.message).backend == "declared"

@@ -100,6 +100,7 @@ def test_invoke_preserves_full_response_and_keeps_it_out_of_next_request():
     ({"timings": {"choices": []}}, "sglang"),
     ({"sglext": {}}, "sglang"),
     ({"timings": {"prompt_n": 1}}, "llama-server"),
+    ({"backend": "muse-inference", "timings": {"prompt_n": 1}}, "muse-inference"),
     ({"usage": {}}, None),
     ({"system_fingerprint": "fp_other"}, None),
 ])

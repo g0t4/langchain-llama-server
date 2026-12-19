@@ -34,6 +34,7 @@ class CompletionStats(BaseModel):
     output: OutputStats
     time_to_first_token_ms: float | None = None
     queue_ms: float | None = None
+    backend: str | None = None
 
 
 def _object(value) -> dict:
@@ -75,15 +76,20 @@ def calculate_stats(source: AccumulatedCompletion | InterruptedCompletion | AIMe
     """Read the latest report of each kind. All calculations are request-local."""
     if isinstance(source, InterruptedCompletion):
         events = source.raw_chunks
+        backend = source.backend
     elif isinstance(source, AccumulatedCompletion):
         message = source.message
+        backend = message.response_metadata.get("backend")
         events = source.raw_chunks or [message.response_metadata.get("raw_response", {})]
     else:
         metadata = source.response_metadata
+        backend = metadata.get("backend")
         events = metadata.get("raw_chunks") or [metadata.get("raw_response", {})]
     reports = {}
     multiple_choices = False
     for event in events:
+        if not backend and isinstance(event.get("backend"), str):
+            backend = event["backend"]
         for key in ("usage", "metrics", "sglext", "timings"):
             if isinstance(event.get(key), dict):
                 reports[key] = event[key]
@@ -144,4 +150,4 @@ def calculate_stats(source: AccumulatedCompletion | InterruptedCompletion | AIMe
 
     if out.reasoning_tokens is not None and out.tokens is not None and out.reasoning_tokens <= out.tokens:
         out.non_reasoning_tokens = out.tokens - out.reasoning_tokens
-    return CompletionStats(input=inp, output=out, time_to_first_token_ms=ttft_ms, queue_ms=queue_ms)
+    return CompletionStats(input=inp, output=out, time_to_first_token_ms=ttft_ms, queue_ms=queue_ms, backend=backend)
