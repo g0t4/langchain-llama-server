@@ -1,7 +1,8 @@
 from langchain_core.messages import AIMessage
 import pytest
 
-from langchain_openai_compatible import AccumulatedCompletion, calculate_stats
+from langchain_openai_compatible import AccumulatedCompletion, calculate_report_stats, calculate_stats
+from langchain_openai_compatible.stats import acceptance_rate, aggregate_token_rate
 
 
 def completion(*events):
@@ -89,3 +90,50 @@ def test_backend_from_metadata_or_raw_events():
     trace.message.response_metadata["backend"] = "declared"
     assert calculate_stats(trace).backend == "declared"
     assert calculate_stats(trace.message).backend == "declared"
+
+
+@pytest.mark.parametrize("drafted,accepted,expected", [
+    (125, 101, 101 / 125), (None, None, None), (0, 0, None), (5, None, None),
+    (5, 0, 0), (5, 6, None),
+])
+def test_draft_acceptance_rate(drafted, accepted, expected):
+    assert acceptance_rate(drafted, accepted) == expected
+
+
+@pytest.mark.parametrize("cached,ttft", [(None, 100), (100, 100), (101, 100), (0, 0)])
+def test_vllm_estimates_require_usable_counts_and_durations(cached, ttft):
+    report = {"usage": {"prompt_tokens": 100, "completion_tokens": 1,
+                        "prompt_tokens_details": {"cached_tokens": cached}},
+              "metrics": {"time_to_first_token_ms": ttft, "generation_time_ms": 10}}
+    stats = calculate_report_stats(report)
+    assert stats.input.estimated_tokens_per_second is None
+    assert stats.output.tokens_per_second is None
+    report["usage"]["completion_tokens"] = 10
+    report["metrics"]["generation_time_ms"] = 0
+    assert calculate_report_stats(report).output.tokens_per_second is None
+
+
+def test_projected_reports_match_captured_events():
+    report = {"backend": "muse-inference",
+              "timings": {"prompt_n": 1, "cache_n": 248, "predicted_n": 8},
+              "usage": {"completion_tokens_details": {"reasoning_tokens": 5}}}
+    stats = calculate_report_stats(report)
+    assert stats == calculate_stats(completion(report))
+    assert stats.input.tokens == 249
+    assert stats.total_tokens == 257
+
+
+def test_projected_sglang_merges_choice_and_separate_draft_report():
+    report = {"timings": {"choices": [{"decode_throughput": 200, "completion_tokens": 3}]},
+              "sglext": {"spec_tokens_details": {"spec_num_proposed_drafts": 4,
+                                                 "spec_num_correct_drafts": 3}}}
+    output = calculate_report_stats(report).output
+    assert output.mean_itl_ms == 5
+    assert output.draft.acceptance_rate == 0.75
+
+
+def test_pool_intervals_excludes_one_first_token_per_decode():
+    assert aggregate_token_rate([100, 200], [990, 1990], exclude_first=True) == 100
+    assert aggregate_token_rate([100, 200], [1000, 2000]) == 100
+    assert aggregate_token_rate([1, 1], [0, 0], exclude_first=True) is None
+    assert aggregate_token_rate([100, 200], [1000, None]) is None

@@ -8,7 +8,7 @@ from .completion import (
     acapture_completion,
     capture_completion,
 )
-from .stats import CompletionStats, calculate_stats
+from .stats import CompletionStats, calculate_report_stats, calculate_stats
 from .tracing import JsonlTrace, model_trace_fields
 
 __all__ = [
@@ -22,6 +22,7 @@ __all__ = [
     "CompletionStats",
     "InterruptedCompletion",
     "acapture_completion",
+    "calculate_report_stats",
     "calculate_stats",
     "capture_completion",
 ]

@@ -262,3 +262,8 @@ the capture context, including on failure. A merged graph message has no client
 clock samples. Full records may contain sensitive text, tool calls, headers and
 raw backend data. Use `model_trace_fields(answer, include_completion=False)`
 for stats only. No files are created unless you opt into a writer.
+
+For a trace loader that already projects backend fields onto a dictionary,
+`calculate_report_stats(report)` returns the same `CompletionStats` as the live
+client. Pass through `backend`, `usage`, `metrics`, `timings` and `sglext` when
+available. TTFT-based input estimates stay separate from measured prefill.

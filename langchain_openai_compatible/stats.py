@@ -67,12 +67,37 @@ def _ratio(numerator, denominator):
     return None
 
 
+def acceptance_rate(drafted, accepted):
+    """Fraction accepted, preserving the distinction between unknown and zero."""
+    if accepted is not None and drafted is not None and 0 <= accepted <= drafted:
+        return _ratio(accepted, drafted)
+    return None
+
+
+def uncached_tokens(total, cached):
+    if total is not None and cached is not None and 0 <= cached <= total:
+        return total - cached
+    return None
+
+
+def aggregate_token_rate(counts, durations_ms, *, exclude_first=False):
+    """Pool measured intervals. Decode after TTFT excludes one token per turn."""
+    intervals = 0
+    elapsed = 0
+    for count, duration in zip(counts, durations_ms, strict=True):
+        if count is None or duration is None or duration < 0:
+            return None
+        intervals += max(0, count - int(exclude_first))
+        elapsed += duration
+    return _ratio(intervals * 1000, elapsed) if intervals else None
+
+
 def _draft(fields, drafted_key, accepted_key, rate_key=None, length_key=None):
     drafted = _count(fields, drafted_key)
     accepted = _count(fields, accepted_key)
     rate = _number(fields, rate_key)
-    if rate is None and accepted is not None and drafted is not None and accepted <= drafted:
-        rate = _ratio(accepted, drafted)
+    if rate is None:
+        rate = acceptance_rate(drafted, accepted)
     length = _number(fields, length_key)
     if any(v is not None for v in (drafted, accepted, rate, length)):
         return DraftStats(drafted_tokens=drafted, accepted_tokens=accepted,
@@ -100,7 +125,8 @@ def _sglang(timings, extension, inp: InputStats, out: OutputStats):
         out.tokens = _count(choice, "completion_tokens")
     if out.reasoning_tokens is None:
         out.reasoning_tokens = _count(choice, "reasoning_tokens")
-    out.tokens_per_second = _number(choice, "decode_throughput")
+    out.tokens_per_second = _number(choice, "decode_throughput") or None
+    out.mean_itl_ms = _ratio(1000, out.tokens_per_second)
     forward = _number(choice, "forward_entry_time")
     prefilled = _number(choice, "prefill_finished_time")
     if forward is not None and prefilled is not None and prefilled >= forward:
@@ -158,11 +184,20 @@ def calculate_stats(source: AccumulatedCompletion | InterruptedCompletion | AIMe
         events = source.raw_chunks if isinstance(source, AccumulatedCompletion) else metadata.get("raw_chunks", [])
         backend = metadata.get("backend")
         native = message.usage_metadata or {}
+    return _calculate(metadata, events, backend, native)
+
+
+def calculate_report_stats(report: dict) -> CompletionStats:
+    """Accept projected usage, metrics, timings and sglext without a LangChain message."""
+    return _calculate(report, [], report.get("backend"), {})
+
+
+def _calculate(metadata, events, backend, native):
     payload = _object(metadata.get("raw_response"))
     reports = collect_reports([metadata, payload, *events])
     backend = backend or next((e["backend"] for e in events if e.get("backend")), None)
     backend = backend or infer_backend({**payload, **reports}, metadata)
-    multi = (metadata.get("multiple_choices") or multiple_choices(payload)
+    multi = (metadata.get("multiple_choices") or multiple_choices(metadata) or multiple_choices(payload)
              or any(multiple_choices(e) for e in events)
              or multiple_choices(reports.get("timings", {})))
 
@@ -194,18 +229,17 @@ def calculate_stats(source: AccumulatedCompletion | InterruptedCompletion | AIMe
     elif timings:
         _flat_timings(timings, inp, out)
 
-    if inp.uncached_tokens is None and inp.tokens is not None and inp.cached_tokens is not None:
-        if inp.tokens >= inp.cached_tokens:
-            inp.uncached_tokens = inp.tokens - inp.cached_tokens
+    if inp.uncached_tokens is None:
+        inp.uncached_tokens = uncached_tokens(inp.tokens, inp.cached_tokens)
     if inp.uncached_tokens and inp.prefill_ms and inp.tokens_per_second is None:
         inp.tokens_per_second = inp.uncached_tokens * 1000 / inp.prefill_ms
     # TTFT includes scheduling and first-token work. Keep this estimate separate.
     if inp.uncached_tokens and ttft_ms:
-        inp.estimated_tokens_per_second = inp.uncached_tokens * 1000 / ttft_ms
+        inp.estimated_tokens_per_second = aggregate_token_rate([inp.uncached_tokens], [ttft_ms])
     # SGLang and vLLM generation time spans N-1 inter-token intervals.
     if ((metrics or "choices" in timings) and out.tokens_per_second is None
             and out.decode_ms and out.tokens is not None and out.tokens > 1):
-        out.tokens_per_second = (out.tokens - 1) * 1000 / out.decode_ms
+        out.tokens_per_second = aggregate_token_rate([out.tokens], [out.decode_ms], exclude_first=True)
     if out.reasoning_tokens is not None and out.tokens is not None and out.reasoning_tokens <= out.tokens:
         out.non_reasoning_tokens = out.tokens - out.reasoning_tokens
     total = _first(_count(usage, "total_tokens"), _count(native, "total_tokens"))
