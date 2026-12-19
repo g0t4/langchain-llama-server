@@ -21,7 +21,10 @@ def test_recalculate_split_sglang_reports_from_saved_trace():
     )
     saved = trace.model_dump_json()
     stats = calculate_stats(AccumulatedCompletion.model_validate_json(saved))
-    assert stats.input.model_dump() == {"tokens": 60, "cached_tokens": 20, "tokens_per_second": 160}
+    assert stats.input.model_dump() == {
+        "tokens": 60, "cached_tokens": 20, "uncached_tokens": 40, "tokens_per_second": 160,
+        "prefill_ms": 250, "estimated_tokens_per_second": 80,
+    }
     assert stats.output.tokens == stats.output.non_reasoning_tokens == 10
     assert stats.output.tokens_per_second == 50
     assert stats.output.draft.acceptance_rate == 0.5

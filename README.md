@@ -35,10 +35,10 @@ This chat model targets in-process hosting using llama.cpp. It doesn't support l
 
 ## ChatOpenAICompatible
 
-Use this sibling client for SGLang, vLLM, or llama-server chat completions.
+Use this sibling client for SGLang, vLLM, llama-server or Muse chat completions.
 Pass backend-specific request options through `extra_body`.
 
-This combines what I learned building an dusing the first ChatLlamaServer.
+This combines what I learned building and using the first ChatLlamaServer.
 I really find myself wanting the original input chunks attached to the langchain output chunks.
 So that's what codex and I setup here!
 
@@ -59,7 +59,7 @@ Goals:
   - as needed, expand to any openai compat backend
 - Store the server-reported model ID in `response_metadata["model"]` on JSON completions and the first stream event carrying a nonempty model. Interrupted traces expose it as `trace.model` when observed. The configured request alias may differ.
 - ☑ Infer `backend` and store it in `response_metadata["backend"]`.
-  - The deployment can declare its name in the `X-Inference-Backend` HTTP response header. This takes precedence over `Server: llama.cpp` and payload inference. Headers are captured by default in `response_metadata["headers"]` on the first stream chunk or completed response. Set `include_response_headers=False` for payload-only inference.
+  - The deployment can declare its name in the `X-Inference-Backend` HTTP response header. This takes precedence over the top-level `backend` field, then `Server: llama.cpp` and payload inference. Headers are captured by default in `response_metadata["headers"]` on the first stream chunk or completed response. Set `include_response_headers=False` for payload-only inference.
   - `vllm` from its `vllm-` fingerprint or the combination of `usage` and `metrics`.
   - `sglang` from `sglext`, `timings.choices`, or a choice carrying `matched_stop`.
   - `llama-server` from its build fingerprint (e.g. `b12230-a4d4f2fd4`) or a `timings` object without `choices`.
@@ -120,15 +120,50 @@ The final result becomes available when iteration runs to exhaustion. If the
 consumer breaks early or the request fails, `stream.raw_chunks` contains the
 events captured so far and `get_final_completion()` raises `RuntimeError`.
 
+### Consume progress and a final result from any LangChain chat model
+
+Use the same wrapper for a tool binding or any model yielding LangChain
+`AIMessageChunk` objects. Ordinary iteration yields the provider's chunks.
+Call `stream.preview()` on redraw to get a detached partial message, including
+unfinished tool calls. Only validate or execute calls from the final message.
+
+```python
+from langchain_openai_compatible import ChunkEvent, capture_completion
+
+with capture_completion(bound.stream(messages)) as stream:
+    for event in stream.events():
+        if isinstance(event, ChunkEvent):
+            render_delta(event.chunk)
+            for payload in event.raw_chunks:
+                record_backend_event(payload)
+        else:
+            # One AccumulatedCompletion after the iterator finishes.
+            print(event.message.text, event.stats.total_tokens)
+```
+
+Choose either ordinary iteration or `events()` for a request. Both use the
+same single pass. Async callers use `acapture_completion` and `async for`.
+A provider may expose no raw events. The wrapper still assembles the message
+and uses LangChain usage metadata. It cannot recover discarded server fields.
+The completion event is local and never appended to `raw_chunks`. Early exits
+leave a trace accessible after context exit and emit no completion.
+
 ### Calculate standardized stats
 
 ```python
 from langchain_openai_compatible import AccumulatedCompletion, calculate_stats
 
-stats = calculate_stats(completion)  # also accepts the AIMessage returned by invoke()
+stats = completion.stats  # also available as stream.stats after exhaustion
+# For a non-streaming response, use calculate_stats(model.invoke(messages)).
 print(stats.input.cached_tokens, stats.output.tokens_per_second)
 replayed = calculate_stats(AccumulatedCompletion.model_validate_json(trace_json))
 ```
+
+The final message carries the latest `usage`, `metrics`, `timings` and `sglext`
+reports in `response_metadata`. Traces keep the original events for replay.
+The `.stats` property recalculates on access and stays out of serialized traces.
+Store `completion.stats.model_dump(mode="json")` alongside a trace if you want
+a snapshot of the numbers shown at the time.
 
 The calculator reads the last non-null report of each kind independently, so
 usage snapshots count once and diagnostics on separate events survive. Values of
@@ -137,9 +172,13 @@ including after loading an older trace.
 
 | Field | Meaning |
 |---|---|
+| `backend`, `total_tokens` | Server identity and total usage, falling back to input plus output. |
+| `input.uncached_tokens`, `input.prefill_ms` | Newly processed tokens and prefill duration when available. |
+| `input.estimated_tokens_per_second` | Uncached tokens divided by TTFT in seconds. Includes scheduling and first-token overhead. |
+| `output.decode_ms`, `output.mean_itl_ms`, `output.overall_tokens_per_second` | Generation duration, mean inter-token latency, and throughput including prefill. |
 | `input.tokens`, `cached_tokens` | Total prompt tokens and the subset served from cache. llama-server can supply both through timings alone. |
 | `input.tokens_per_second` | Prompt processing throughput. llama-server reports it directly. SGLang uses uncached tokens divided by the forward-entry to prefill-finished interval. |
-| `output.tokens_per_second` | Decode throughput. llama-server and SGLang report it directly. For vLLM use 1000 divided by mean inter-token latency in milliseconds. |
+| `output.tokens_per_second` | Decode throughput. llama-server and SGLang report it directly. vLLM uses 1000 divided by mean inter-token latency in milliseconds. SGLang and vLLM fall back to (N − 1) intervals divided by decode seconds. |
 | `output.tokens`, `reasoning_tokens`, `non_reasoning_tokens` | Output total, reported reasoning count, and their difference when valid. Non-reasoning output can include tool calls. |
 | `output.draft` | Drafted and accepted token counts, acceptance rate (fraction), and reported mean acceptance length. A reported rate takes precedence over a ratio derived from counts. |
 | `time_to_first_token_ms`, `queue_ms` | Server-reported TTFT and queue time, converted to milliseconds. |

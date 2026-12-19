@@ -1,12 +1,28 @@
 from asyncio import CancelledError
 from contextlib import asynccontextmanager, contextmanager
 from collections.abc import AsyncIterator, Iterator
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from time import monotonic_ns
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from langchain_core.messages import AIMessage, AIMessageChunk, message_chunk_to_message
+from langchain_core.messages.ai import UsageMetadata, add_usage
 from pydantic import BaseModel, Field, computed_field
+
+from .reports import REPORT_KEYS, collect_reports, multiple_choices
+
+if TYPE_CHECKING:
+    from .stats import CompletionStats
+
+
+class _Trace(BaseModel):
+    @property
+    def stats(self) -> "CompletionStats":
+        """Recalculate on access so serialized traces retain the original evidence."""
+        from .stats import calculate_stats
+
+        return calculate_stats(self)
 
 
 class ClientTiming(BaseModel):
@@ -25,7 +41,7 @@ class ClientTiming(BaseModel):
         return self.event_offsets_ms[0] if self.event_offsets_ms else None
 
 
-class AccumulatedCompletion(BaseModel):
+class AccumulatedCompletion(_Trace):
     """A finished assistant message and the ordered backend events that produced it."""
 
     outcome: Literal["completed"] = "completed"
@@ -34,7 +50,7 @@ class AccumulatedCompletion(BaseModel):
     client_timing: ClientTiming | None = None
 
 
-class InterruptedCompletion(BaseModel):
+class InterruptedCompletion(_Trace):
     """Captured backend events from a stream that did not naturally exhaust."""
 
     outcome: Literal["cancelled", "error"]
@@ -43,14 +59,31 @@ class InterruptedCompletion(BaseModel):
     backend: str | None = None
     model: str | None = None
     headers: dict[str, str] | None = None
+    reports: dict = Field(default_factory=dict)
+    usage_metadata: UsageMetadata | None = None
     error_type: str | None = None
     error_message: str | None = None
+
+
+@dataclass(frozen=True)
+class ChunkEvent:
+    """One LangChain message delta and any original events it represents."""
+
+    chunk: AIMessage
+
+    @property
+    def raw_chunks(self) -> list[dict]:
+        return self.chunk.response_metadata.get("raw_chunks", [])
 
 
 class _Accumulator:
     def __init__(self):
         self.raw_chunks: list[dict] = []
         self._parts: list[AIMessage] = []
+        self._reports: dict = {}
+        self._labels: dict = {}
+        self._preview: AIMessage | None = None
+        self._preview_count = 0
         self._result: AccumulatedCompletion | InterruptedCompletion | None = None
 
         self.client_timing: ClientTiming | None = None
@@ -75,8 +108,44 @@ class _Accumulator:
 
         # Keep a snapshot before handing the editable chunk to the consumer.
         part = chunk.model_copy(deep=True)
-        self.raw_chunks.extend(part.response_metadata.pop("raw_chunks", []))
+        metadata = part.response_metadata
+        events = metadata.pop("raw_chunks", [])
+        self.raw_chunks.extend(events)
+        for key in ("backend", "model"):
+            label = metadata.get(key)
+            if isinstance(label, str) and label:
+                metadata.pop(key)
+                self._labels.setdefault(key, label)
+            elif key not in self._labels:
+                for event in events:
+                    if isinstance(event.get(key), str) and event[key]:
+                        self._labels[key] = event[key]
+                        break
+        # Keep snapshots out of LangChain's additive metadata merge.
+        self._reports.update(collect_reports([metadata, *events]))
+        if any(multiple_choices(event) for event in events):
+            self._reports["multiple_choices"] = True
+        for key in REPORT_KEYS:
+            if isinstance(metadata.get(key), dict):
+                metadata.pop(key)
         self._parts.append(part)
+
+    def preview(self) -> AIMessage:
+        """Merge only new chunks when a UI asks for progress. Never execute partial calls."""
+        if not self._parts:
+            raise RuntimeError("Preview requires an active stream with at least one chunk.")
+        pending = [part.model_copy(update={"response_metadata": {}, "usage_metadata": None})
+                   for part in self._parts[self._preview_count:]]
+        if self._preview is None:
+            self._preview = pending.pop(0)
+        if pending:
+            self._preview = self._preview + pending
+        self._preview_count = len(self._parts)
+        return self._preview.model_copy(deep=True)
+
+    @property
+    def stats(self) -> "CompletionStats":
+        return self.get_trace().stats
 
     def _end_timing(self) -> None:
         if self.client_timing is None or self.client_timing.ended_at is not None:
@@ -84,19 +153,28 @@ class _Accumulator:
         self.client_timing.elapsed_ms = self._elapsed_ms()
         self.client_timing.ended_at = datetime.now(timezone.utc)
 
+    def _usage(self) -> UsageMetadata | None:
+        # OpenAI usage snapshots are cumulative. Other LangChain providers
+        # may split input and output usage into additive deltas.
+        usage = None
+        for part in self._parts:
+            if part.usage_metadata is not None:
+                usage = part.usage_metadata if "usage" in self._reports else add_usage(usage, part.usage_metadata)
+        return usage
+
     def _interrupt(self, error: BaseException | None = None) -> None:
         if self._result is not None:
             return
         self._end_timing()
         cancelled = error is None or isinstance(error, (GeneratorExit, CancelledError, KeyboardInterrupt))
-        metadata = {}
+        metadata = self._labels.copy()
         for part in self._parts:
-            for key in ("backend", "model", "headers"):
-                if key in part.response_metadata:
-                    metadata[key] = part.response_metadata[key]
+            if "headers" in part.response_metadata:
+                metadata["headers"] = part.response_metadata["headers"]
         self._result = InterruptedCompletion(
             outcome="cancelled" if cancelled else "error",
             raw_chunks=self.raw_chunks, client_timing=self.client_timing,
+            reports=self._reports, usage_metadata=self._usage(),
             **metadata,
             error_type=type(error).__name__ if error is not None else None,
             error_message=str(error) if error is not None else None,
@@ -110,18 +188,18 @@ class _Accumulator:
         first, *rest = self._parts
         # LangChain yields one ordinary AIMessage when streaming is disabled.
         if not isinstance(first, AIMessageChunk):
+            first.response_metadata.update(self._reports | self._labels)
             self._result = AccumulatedCompletion(
                 message=first, raw_chunks=self.raw_chunks, client_timing=self.client_timing,
             )
             self._parts.clear()
             return
-        # Usage reports on these backends are cumulative snapshots.
-        usage = next((p.usage_metadata for p in reversed(self._parts)
-                      if p.usage_metadata is not None), None)
+        usage = self._usage()
         for part in self._parts:
             part.usage_metadata = None
         merged = first + rest
         merged.usage_metadata = usage
+        merged.response_metadata.update(self._reports | self._labels)
         # Retain exact arguments for consumers that strictly validate completed calls.
         if merged.tool_call_chunks:
             merged.additional_kwargs["tool_calls"] = [
@@ -163,6 +241,12 @@ class CompletionStream(_Accumulator, Iterator[AIMessageChunk]):
             self._interrupt(error)
             raise
 
+    def events(self) -> Iterator[ChunkEvent | AccumulatedCompletion]:
+        """Yield each delta followed by one completion after natural exhaustion."""
+        for chunk in self:
+            yield ChunkEvent(chunk)
+        yield self.get_final_completion()
+
     def __next__(self):
         return next(self._iterator)
 
@@ -189,6 +273,11 @@ class AsyncCompletionStream(_Accumulator, AsyncIterator[AIMessageChunk]):
         except BaseException as error:
             self._interrupt(error)
             raise
+
+    async def events(self) -> AsyncIterator[ChunkEvent | AccumulatedCompletion]:
+        async for chunk in self:
+            yield ChunkEvent(chunk)
+        yield self.get_final_completion()
 
     async def __anext__(self):
         return await anext(self._iterator)

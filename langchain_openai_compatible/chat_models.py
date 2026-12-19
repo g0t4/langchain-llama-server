@@ -1,4 +1,3 @@
-import re
 from collections.abc import AsyncIterator, Iterator
 from contextlib import AbstractAsyncContextManager, AbstractContextManager
 from copy import deepcopy
@@ -12,6 +11,7 @@ from langchain_core.runnables import RunnableConfig
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
 from langchain_openai.chat_models.base import BaseChatOpenAI
 
+from .reports import collect_reports, infer_backend
 from .completion import AsyncCompletionStream, CompletionStream, acapture_completion, capture_completion
 
 
@@ -23,41 +23,10 @@ def _preserve_reasoning(message: BaseMessage, fields: dict) -> None:
         message.additional_kwargs["reasoning_content"] = reasoning
 
 
-def _infer_backend(payload: dict, generation_info: dict | None) -> str | None:
-    headers = (generation_info or {}).get("headers", {})
-    declared = headers.get("x-inference-backend", "").strip().lower()
-    if declared:
-        return declared
-    backend = payload.get("backend")
-    if isinstance(backend, str) and backend.strip():
-        return backend.strip().lower()
-    if headers.get("server", "").lower() == "llama.cpp":
-        return "llama-server"
-
-    fingerprint = payload.get("system_fingerprint") or ""
-    if fingerprint.startswith("vllm-"):
-        return "vllm"
-    if re.fullmatch(r"b[0-9]+-[0-9a-f]+", fingerprint):
-        return "llama-server"
-
-    timings = payload.get("timings")
-    if payload.get("sglext") is not None or (
-        isinstance(timings, dict) and "choices" in timings
-    ):
-        return "sglang"
-    if isinstance(timings, dict):
-        return "llama-server"
-    if isinstance(payload.get("usage"), dict) and isinstance(payload.get("metrics"), dict):
-        return "vllm"
-    if any("matched_stop" in choice for choice in payload.get("choices") or []):
-        return "sglang"
-    return None
-
-
 def _label_stream_chunk(chunk: ChatGenerationChunk, labeled: set[str]) -> None:
     metadata = chunk.message.response_metadata
     for payload in metadata.get("raw_chunks", []):
-        if "backend" not in labeled and (backend := _infer_backend(payload, chunk.generation_info)):
+        if "backend" not in labeled and (backend := infer_backend(payload, chunk.generation_info)):
             metadata["backend"] = backend
             labeled.add("backend")
         model = payload.get("model")
@@ -124,10 +93,12 @@ class ChatOpenAICompatible(BaseChatOpenAI):
     ) -> ChatResult:
         result = super()._create_chat_result(response, generation_info)
         payload = response if isinstance(response, dict) else response.model_dump()
-        backend = _infer_backend(payload, generation_info)
+        backend = infer_backend(payload, generation_info)
         model = payload.get("model")
         for generation, choice in zip(result.generations, payload["choices"]):
-            generation.message.response_metadata["raw_response"] = deepcopy(payload)
+            metadata = generation.message.response_metadata
+            metadata["raw_response"] = deepcopy(payload)
+            metadata.update(deepcopy(collect_reports([payload])))
             if isinstance(model, str) and model.strip():
                 generation.message.response_metadata["model"] = model
             if backend:
