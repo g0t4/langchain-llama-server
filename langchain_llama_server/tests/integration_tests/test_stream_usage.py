@@ -1,7 +1,7 @@
 from langchain_llama_server.chat_models import ChatLlamaServer
 import rich
 
-from .manual_tests.endpoints import LLAMA_SERVER_MUSE_BASE_URL, SGLANG_QWEN38_BASE_URL, VLLM_INKLING2MINI_BASE_URL
+from .manual_tests.endpoints import LLAMA_SERVER_MUSE_BASE_URL, SGLANG_QWEN38_BASE_URL, VLLM_BASE_URL, VLLM_MODEL
 
 
 class TestLlamaServer_Streaming_Manually:
@@ -161,8 +161,8 @@ class TestVLLM_Streaming_Manually:
         print()  # avoid print on test name line
         model = ChatLlamaServer(
             api_key="",
-            model="",
-            base_url=VLLM_INKLING2MINI_BASE_URL,
+            model=VLLM_MODEL,
+            base_url=VLLM_BASE_URL,
             debugme=True,
             stream_usage=True,
         )
@@ -229,8 +229,8 @@ class TestVLLM_Streaming_Manually:
 
         model = ChatLlamaServer(
             api_key="",
-            model="",
-            base_url=VLLM_INKLING2MINI_BASE_URL,
+            model=VLLM_MODEL,
+            base_url=VLLM_BASE_URL,
             debugme=True,
             stream_usage=False,
         )

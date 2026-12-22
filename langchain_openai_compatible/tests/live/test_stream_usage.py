@@ -19,7 +19,8 @@ from langchain_openai_compatible import AccumulatedCompletion, ChatOpenAICompati
 pytestmark = pytest.mark.skipif(os.getenv("LIVE_CHAT") != "1", reason="set LIVE_CHAT=1")
 BASE_URLS = {
     "llama_server": "http://build21.lan:8016/v1",
-    "vllm": "http://build21.lan:8017/v1",
+    "vllm": "http://paxy.lan:8014/v1",
+    "basalt": "http://build21.lan:8017/v1",
     "sglang": "http://build21.lan:8027/v1",
 }
 DIAGNOSTICS = ("usage", "timings", "metrics", "sglext")
@@ -61,9 +62,10 @@ def stream(backend, usage, **extra_body):
 
     prefix = backend.upper()
     url = os.getenv(f"{prefix}_BASE_URL", BASE_URLS[backend])
+    default_model = "deepseek-v4-flash-vision" if backend == "vllm" and url == BASE_URLS["vllm"] else ""
     with httpx.Client(event_hooks={"response": [capture]}, timeout=30) as http:
         client = ChatOpenAICompatible(
-            base_url=url, model=os.getenv(f"{prefix}_MODEL", ""), api_key="",
+            base_url=url, model=os.getenv(f"{prefix}_MODEL", default_model), api_key="",
             http_client=http, timeout=30, max_retries=0,
         )
         with client.stream_completion(
@@ -81,7 +83,7 @@ def stream(backend, usage, **extra_body):
     assert completion.message.response_metadata["model"] == model
 
     stats = calculate_stats(completion)
-    if usage or backend == "llama_server":
+    if usage or backend in ("llama_server", "basalt"):
         assert stats.input.tokens > 0
         assert stats.output.tokens > 0
         assert stats.output.tokens_per_second > 0
@@ -203,4 +205,17 @@ def test_sglang_without_usage():
     assert has_text(text) and not has_text(finish)
     assert finish_reason(finish) in ("stop", "length")
     assert all(not diagnostics(e) for e in events)
+    assert_langchain(events, chunks)
+
+@pytest.mark.parametrize("usage", [True, False])
+def test_basalt(usage):
+    events, chunks = stream("basalt", usage)
+    # Basalt always returns counts. include_usage moves them to a separate event.
+    finish = events[-2] if usage else events[-1]
+    assert finish_reason(finish) == "length"
+    assert finish["timings"]["predicted_n"] == 16
+    assert events[-1]["usage"]["completion_tokens"] == 16
+    if usage:
+        assert not finish.get("usage")
+        assert events[-1]["choices"] == []
     assert_langchain(events, chunks)

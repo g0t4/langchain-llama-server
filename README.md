@@ -35,7 +35,7 @@ This chat model targets in-process hosting using llama.cpp. It doesn't support l
 
 ## ChatOpenAICompatible
 
-Use this sibling client for SGLang, vLLM, llama-server or Muse chat completions.
+Use this sibling client for Basalt, SGLang, vLLM, llama-server or Muse chat completions.
 Pass backend-specific request options through `extra_body`.
 
 This combines what I learned building and using the first ChatLlamaServer.
@@ -178,7 +178,7 @@ including after loading an older trace.
 | `output.decode_ms`, `output.mean_itl_ms`, `output.overall_tokens_per_second` | Generation duration, mean inter-token latency, and throughput including prefill. |
 | `input.tokens`, `cached_tokens` | Total prompt tokens and the subset served from cache. llama-server can supply both through timings alone. |
 | `input.tokens_per_second` | Prompt processing throughput. llama-server reports it directly. SGLang uses uncached tokens divided by the forward-entry to prefill-finished interval. |
-| `output.tokens_per_second` | Decode throughput. llama-server and SGLang report it directly. vLLM uses 1000 divided by mean inter-token latency in milliseconds. SGLang and vLLM fall back to (N − 1) intervals divided by decode seconds. |
+| `output.tokens_per_second` | Decode throughput. Basalt, llama-server and SGLang report it directly. vLLM uses 1000 divided by mean inter-token latency in milliseconds. SGLang and vLLM fall back to (N − 1) intervals divided by decode seconds. |
 | `output.tokens`, `reasoning_tokens`, `non_reasoning_tokens` | Output total, reported reasoning count, and their difference when valid. Non-reasoning output can include tool calls. |
 | `output.draft` | Drafted and accepted token counts, acceptance rate (fraction), and reported mean acceptance length. A reported rate takes precedence over a ratio derived from counts. |
 | `time_to_first_token_ms`, `queue_ms` | Server-reported TTFT and queue time, converted to milliseconds. |
@@ -190,7 +190,7 @@ also works without a recognized backend.
 ### Verify a hosted stream
 
 The [live stream tests](langchain_openai_compatible/tests/live/test_stream_usage.py)
-document the event order observed on the three configured hosts. Each case checks
+document the event order observed on the configured backends. Each case checks
 the server's SSE payloads first, then checks LangChain's messages from the same
 request. Run one case with output visible to compare the two sequences by index:
 
@@ -198,11 +198,17 @@ request. Run one case with output visible to compare the two sequences by index:
 LIVE_CHAT=1 pytest -q -s langchain_openai_compatible/tests/live -k sglang_with_usage
 ```
 
-Drop `-k sglang_with_usage` to run all six cases. To point a case at another
+Drop `-k sglang_with_usage` to run all eight cases. To point a case at another
 deployment, set `SGLANG_BASE_URL` and optionally `SGLANG_MODEL` (or use the
-`VLLM_` or `LLAMA_SERVER_` prefix). The assertions describe these deployments,
+`BASALT_`, `VLLM_` or `LLAMA_SERVER_` prefix). The assertions describe these deployments,
 including the custom SGLang timing extension. The short token budget exercises
-vLLM's length cutoff.
+vLLM's length cutoff. Basalt on build21:8017 always sends usage. With
+`include_usage` the counts follow the finish event in a usage-only chunk.
+Otherwise they share the finish event with timings. To verify Qwen4 as well:
+
+```sh
+LIVE_CHAT=1 BASALT_BASE_URL=http://build21.lan:8032/v1 pytest -q langchain_openai_compatible/tests/live -k basalt
+```
 
 ### Client timing
 
